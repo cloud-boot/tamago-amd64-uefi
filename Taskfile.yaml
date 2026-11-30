@@ -28,7 +28,7 @@ vars:
       if [ -n "$PECTL_DIR" ]; then echo "$PECTL_DIR";
       else echo "{{.TASKFILE_DIR}}/../../go-coff/pectl"; fi
   GOOSPKG: github.com/usbarmory/tamago
-  BUILD_TAGS: linkcpuinit,linkramstart
+  BUILD_TAGS: linkcpuinit,linkramstart,keepmmu
   LDFLAGS: -E cpuinit
 
 tasks:

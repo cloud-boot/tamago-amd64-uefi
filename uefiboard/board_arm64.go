@@ -1,13 +1,10 @@
 // cloud-boot UEFI board — arm64-specific Go hooks.
 //
-// Self-contained on arm64 (does NOT import the TamaGo framework's arm64
-// CPU package), for the same reason board_riscv64.go is self-contained:
-// the framework's `arm64.Init` is linknamed to `runtime/goos.Hwinit0`
-// and calls `cpu.InitMMU()`, which under UEFI on AArch64 clobbers the
-// firmware's page tables (the firmware has already set up Normal/Cacheable
-// RAM + Device MMIO mappings and we depend on them) and hangs bring-up.
-// We supply our own `Hwinit0` linkname below; importing the framework's
-// arm64 package alongside ours would cause a duplicate-linkname error.
+// Imports the TamaGo framework's arm64 package built with the `keepmmu`
+// tag (see board_arm64_keepmmu.go): its Hwinit0 then only enables
+// FP/SIMD and keeps the firmware's page tables, which already map RAM
+// Normal/Cacheable and MMIO as Device. Without the tag the framework
+// rebuilds the MMU, which under UEFI hangs bring-up.
 //
 // Nanotime reads CNTPCT_EL0 directly (Generic Timer "physical count" CSR)
 // and rescales by CNTFRQ_EL0 (counter frequency); both are available at
@@ -53,15 +50,6 @@ func rdcntpct() uint64
 // rdcntfrq reads CNTFRQ_EL0 (Generic Timer Counter Frequency, in Hz).
 // Defined in board_arm64.s.
 func rdcntfrq() uint64
-
-// hwinit0 takes the place of framework arm64.Init when this package
-// is built. Empty: cpuinit_arm64.s already did the heavy lifting
-// (AllocatePages → RamStart/Bloc, SP, SCTLR.A, CPACR.FPEN) before
-// the runtime started. Anything we'd add here would run on a Go
-// stack — fine — but there's nothing left that needs the goos hook.
-//
-//go:linkname hwinit0 runtime/goos.Hwinit0
-func hwinit0() {}
 
 //go:linkname hwinit1 runtime/goos.Hwinit1
 func hwinit1() {
