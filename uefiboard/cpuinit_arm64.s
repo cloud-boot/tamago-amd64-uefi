@@ -63,7 +63,15 @@ TEXT cpuinit(SB),NOSPLIT|NOFRAME,$0
 	// the page chunk we just allocated.
 	MOVD	·heapBase(SB), R3
 	MOVD	R3, runtime∕goos·RamStart(SB)
-	MOVD	R3, runtime∕goos·Bloc(SB)
+	// The heap starts one page above RamStart: the framework's
+	// arm64.CPU.Init writes its exception vector table at RamStart
+	// (2048-byte aligned, 0x600 bytes used), as it does on every other
+	// tamago arm64 board where RamStart lies below the image. With
+	// Bloc == RamStart that write lands in the Go heap and corrupts
+	// the first allocations ("s.freeindex > s.nelems", measured on
+	// AAVMF + hvf with cmd/elprobe).
+	ADD	$4096, R3, R4
+	MOVD	R4, runtime∕goos·Bloc(SB)
 
 	// SP = RamStart + RamSize - RamStackOffset (top of the chunk,
 	// minus the reserved stack window). Mirrors framework arm64/init.s.

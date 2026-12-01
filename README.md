@@ -41,11 +41,13 @@ Two issues blocked bring-up earlier, both resolved:
    assumption that "all memory is mapped as device memory at start".
    Under UEFI the firmware has already identity-mapped RAM
    (Normal/Cacheable) + MMIO (Device) — rebuilding the MMU clobbered
-   those mappings and the bring-up never returned. Fix: the board no
-   longer imports the framework's arm64 package at all; it implements
-   the small set of hooks it needs (Nanotime via the Generic Timer
-   CSRs, RamSize, RamStackOffset, RNG, empty Hwinit0/1) directly in
-   `board_arm64.go` + `board_arm64.s`. Same shape as the riscv64 leg.
+   those mappings and the bring-up never returned. Fix: the board
+   imports the framework's arm64 package built with the `keepmmu` tag
+   (`github.com/tannevaled/tamago`, via a `go.mod` replace), whose
+   `Hwinit0` only enables FP/SIMD and keeps the firmware's page
+   tables; the rest of the hooks (Nanotime via the Generic Timer CSRs,
+   RamSize, RamStackOffset, RNG, empty Hwinit1) stay in
+   `board_arm64.go` + `board_arm64.s`. See "arm64 handoff" below.
 
 2. **Heap allocation crashed the very first sbrk pass with a
    permission fault.** The earlier shim set `goos.RamStart = &runtime.text + 2 MiB`
@@ -82,6 +84,42 @@ reproduce. The image loads, the three image-protection calls succeed,
 control reaches our `cpuinit`, the runtime brings itself up, the
 goroutine-channel smoke test completes, and `DONE` prints over ConOut
 — same shape as amd64 / arm64 / loong64.
+
+### arm64 handoff (keepmmu)
+
+The arm64 leg is built with `-tags linkcpuinit,linkramstart,keepmmu`
+and the toolchain with the PIE overlay (see `Taskfile.yaml`). `keepmmu`
+supports a handoff at **EL1 only**: at EL2 the framework parks the core
+in `wfe` on purpose. EL1 is what AAVMF gives a guest under `hvf` and
+under KVM without nested virtualisation (the OpenStack-on-Ampere-Altra
+case, Neoverse N1); `-machine virt,virtualization=on` enters at EL2 and
+is not supported.
+
+The probe `cmd/elprobe` prints `CurrentEL`, installs the
+framework's exception vector table (`arm64.CPU.Init`, at `goos.RamStart`),
+takes a physical-timer IRQ through the GICv3, then provokes a data abort.
+Build it like the main image with `./cmd/elprobe` as the package. The
+board itself never calls `CPU.Init`.
+
+`cpuinit_arm64.s` starts the Go heap (`goos.Bloc`) one page above
+`goos.RamStart`: `CPU.Init` writes its vector table at `RamStart`, and
+with `Bloc == RamStart` that write corrupted the first heap allocations.
+
+Boot matrix (AAVMF `edk2-stable202408`, QEMU 11.1.3, Apple M4 Max,
+`-machine virt,gic-version=3`):
+
+| accel / cpu | hello | CurrentEL | vectors + timer IRQ | data abort handled |
+| --- | --- | --- | --- | --- |
+| hvf `-cpu host` | yes | 1 | yes | yes (EC 0x25) |
+| TCG `neoverse-n1` | yes | 1 | yes (INTID 30) | yes (EC 0x25) |
+| TCG `cortex-a72` | yes | not run | not run | not run |
+
+edk2 builds with `PcdDxeNxMemoryProtectionPolicy` (ArmVirt.dsc.inc)
+make `EfiLoaderData` non-executable; the vector table lives in such a
+page. On this firmware build no fault occurs (vectors are fetched and
+executed from `RamStart`), so the policy is not active in it; a
+firmware that enforces it would need the vector page allocated as
+`EfiLoaderCode`, which has not been exercised.
 
 An earlier revision of this README documented a build-pipeline
 mislabel — `BOOTRISCV64.EFI` rodata contained `tamago/amd64` instead
