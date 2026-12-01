@@ -21,9 +21,12 @@
 
 // EFI_BOOT_SERVICES field offsets (UEFI 2.10 §4.2)
 #define EFI_BS_ALLOCATEPAGES   40
+#define EFI_BS_FREEPAGES       48
 
 // EFI_ALLOCATE_TYPE / EFI_MEMORY_TYPE enums (UEFI 2.10 §7.2)
 #define EFI_ALLOCATE_ANY_PAGES  0
+#define EFI_ALLOCATE_ADDRESS    2
+#define EFI_LOADER_CODE         1
 #define EFI_LOADER_DATA         2
 
 TEXT cpuinit(SB),NOSPLIT|NOFRAME,$0
@@ -56,6 +59,30 @@ TEXT cpuinit(SB),NOSPLIT|NOFRAME,$0
 	// fallback console at this point.
 	CBNZ	R0, allocFail
 
+	// Re-type the first page as EfiLoaderCode: it holds the exception
+	// vector table CPU.Init writes at RamStart, and edk2's NX policy
+	// (PcdDxeNxMemoryProtectionPolicy) marks EfiLoaderData non-executable
+	// but leaves EfiLoaderCode executable. The heap above stays LoaderData.
+	// FreePages(heapBase, 1), then AllocatePages(AllocateAddress,
+	// EfiLoaderCode, 1, &heapBase) on the very page just freed.
+	MOVD	·systemTable(SB), R10
+	MOVD	EFI_ST_BOOTSERVICES(R10), R10
+	MOVD	EFI_BS_FREEPAGES(R10), R11
+	MOVD	·heapBase(SB), R0
+	MOVD	$1, R1
+	BL	(R11)
+	CBNZ	R0, allocFail
+
+	MOVD	·systemTable(SB), R10
+	MOVD	EFI_ST_BOOTSERVICES(R10), R10
+	MOVD	EFI_BS_ALLOCATEPAGES(R10), R11
+	MOVD	$EFI_ALLOCATE_ADDRESS, R0
+	MOVD	$EFI_LOADER_CODE, R1
+	MOVD	$1, R2
+	MOVD	$·heapBase(SB), R3
+	BL	(R11)
+	CBNZ	R0, allocFail
+
 	// Wire RamStart + Bloc to the allocated base. Setting both makes
 	// `osinit` skip its `firstmoduledata.end`-based bloc init and use
 	// our base instead, which is the whole point: the runtime's sbrk
@@ -63,7 +90,15 @@ TEXT cpuinit(SB),NOSPLIT|NOFRAME,$0
 	// the page chunk we just allocated.
 	MOVD	·heapBase(SB), R3
 	MOVD	R3, runtime∕goos·RamStart(SB)
-	MOVD	R3, runtime∕goos·Bloc(SB)
+	// The heap starts one page above RamStart: the framework's
+	// arm64.CPU.Init writes its exception vector table at RamStart
+	// (2048-byte aligned, 0x600 bytes used), as it does on every other
+	// tamago arm64 board where RamStart lies below the image. With
+	// Bloc == RamStart that write lands in the Go heap and corrupts
+	// the first allocations ("s.freeindex > s.nelems", measured on
+	// AAVMF + hvf with cmd/elprobe).
+	ADD	$4096, R3, R4
+	MOVD	R4, runtime∕goos·Bloc(SB)
 
 	// SP = RamStart + RamSize - RamStackOffset (top of the chunk,
 	// minus the reserved stack window). Mirrors framework arm64/init.s.

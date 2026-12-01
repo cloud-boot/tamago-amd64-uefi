@@ -41,11 +41,13 @@ Two issues blocked bring-up earlier, both resolved:
    assumption that "all memory is mapped as device memory at start".
    Under UEFI the firmware has already identity-mapped RAM
    (Normal/Cacheable) + MMIO (Device) — rebuilding the MMU clobbered
-   those mappings and the bring-up never returned. Fix: the board no
-   longer imports the framework's arm64 package at all; it implements
-   the small set of hooks it needs (Nanotime via the Generic Timer
-   CSRs, RamSize, RamStackOffset, RNG, empty Hwinit0/1) directly in
-   `board_arm64.go` + `board_arm64.s`. Same shape as the riscv64 leg.
+   those mappings and the bring-up never returned. Fix: the board
+   imports the framework's arm64 package built with the `keepmmu` tag
+   (`github.com/tannevaled/tamago`, via a `go.mod` replace), whose
+   `Hwinit0` only enables FP/SIMD and keeps the firmware's page
+   tables; the rest of the hooks (Nanotime via the Generic Timer CSRs,
+   RamSize, RamStackOffset, RNG, empty Hwinit1) stay in
+   `board_arm64.go` + `board_arm64.s`. See "arm64 handoff" below.
 
 2. **Heap allocation crashed the very first sbrk pass with a
    permission fault.** The earlier shim set `goos.RamStart = &runtime.text + 2 MiB`
@@ -82,6 +84,51 @@ reproduce. The image loads, the three image-protection calls succeed,
 control reaches our `cpuinit`, the runtime brings itself up, the
 goroutine-channel smoke test completes, and `DONE` prints over ConOut
 — same shape as amd64 / arm64 / loong64.
+
+### arm64 handoff (keepmmu)
+
+The arm64 leg is built with `-tags linkcpuinit,linkramstart,keepmmu`
+and the toolchain with the PIE overlay (see `Taskfile.yaml`). `keepmmu`
+supports a handoff at **EL1 only**: at EL2 the framework parks the core
+in `wfe` on purpose. EL1 is what AAVMF gives a guest under `hvf` and
+under KVM without nested virtualisation (the OpenStack-on-Ampere-Altra
+case, Neoverse N1); `-machine virt,virtualization=on` enters at EL2 and
+is not supported.
+
+The probe `cmd/elprobe` prints `CurrentEL`, installs the
+framework's exception vector table (`arm64.CPU.Init`, at `goos.RamStart`),
+takes a physical-timer IRQ through the GICv3, then provokes a data abort.
+Build it like the main image with `./cmd/elprobe` as the package. The
+board itself never calls `CPU.Init`.
+
+`cpuinit_arm64.s` starts the Go heap (`goos.Bloc`) one page above
+`goos.RamStart`: `CPU.Init` writes its vector table at `RamStart`, and
+with `Bloc == RamStart` that write corrupted the first heap allocations.
+
+Boot matrix (AAVMF `edk2-stable202408`, QEMU 11.1.3, Apple M4 Max,
+`-machine virt,gic-version=3`):
+
+| accel / cpu | hello | CurrentEL | vectors + timer IRQ | data abort reaches the framework handler |
+| --- | --- | --- | --- | --- |
+| hvf `-cpu host` | yes | 1 | our physical timer INTID 30: yes; also INTID 27 (the firmware's virtual timer, not ours; it keeps arriving although `elprobe` masks it) | yes (EC 0x25 goes to `DefaultExceptionHandler`, then panic) |
+| TCG `neoverse-n1` | yes | 1 | our physical timer INTID 30: yes; no other INTID | yes (EC 0x25 goes to `DefaultExceptionHandler`, then panic) |
+| TCG `cortex-a72` | yes | not run | not run | not run |
+
+Open question: INTID 27 still arrives on hvf after `DisableInterrupt(27)`
+but not on TCG. It is unexplained, and the pinned tamago fork may be at
+fault, since `gic.Init` does not clear the redistributor PPI enables.
+
+edk2's NX policy (`PcdDxeNxMemoryProtectionPolicy`, ArmVirt.dsc.inc, value
+`0x...7FD5`) sets the bit of `EfiLoaderData` and leaves the one of
+`EfiLoaderCode` clear. So `cpuinit_arm64.s` types the page that holds the
+vector table (the first page of the heap block, `RamStart`) as
+`EfiLoaderCode`: it allocates the block as `EfiLoaderData`, frees its first
+page and allocates that page again at the same address as `EfiLoaderCode`.
+The heap proper stays one `EfiLoaderData` block starting one page above.
+Booted on hvf and TCG `neoverse-n1` with this layout: vectors are
+installed and fetched, the timer IRQ is delivered. The firmware used here
+does not enforce the policy, so the re-type is not shown to be necessary
+on it, only not to break it.
 
 An earlier revision of this README documented a build-pipeline
 mislabel — `BOOTRISCV64.EFI` rodata contained `tamago/amd64` instead
