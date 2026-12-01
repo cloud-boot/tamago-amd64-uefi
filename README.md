@@ -108,18 +108,27 @@ with `Bloc == RamStart` that write corrupted the first heap allocations.
 Boot matrix (AAVMF `edk2-stable202408`, QEMU 11.1.3, Apple M4 Max,
 `-machine virt,gic-version=3`):
 
-| accel / cpu | hello | CurrentEL | vectors + timer IRQ | data abort handled |
+| accel / cpu | hello | CurrentEL | vectors + timer IRQ | data abort reaches the framework handler |
 | --- | --- | --- | --- | --- |
-| hvf `-cpu host` | yes | 1 | yes | yes (EC 0x25) |
-| TCG `neoverse-n1` | yes | 1 | yes (INTID 30) | yes (EC 0x25) |
+| hvf `-cpu host` | yes | 1 | our physical timer INTID 30: yes; also INTID 27 (the firmware's virtual timer, not ours; it keeps arriving although `elprobe` masks it) | yes (EC 0x25 goes to `DefaultExceptionHandler`, then panic) |
+| TCG `neoverse-n1` | yes | 1 | our physical timer INTID 30: yes; no other INTID | yes (EC 0x25 goes to `DefaultExceptionHandler`, then panic) |
 | TCG `cortex-a72` | yes | not run | not run | not run |
 
-edk2 builds with `PcdDxeNxMemoryProtectionPolicy` (ArmVirt.dsc.inc)
-make `EfiLoaderData` non-executable; the vector table lives in such a
-page. On this firmware build no fault occurs (vectors are fetched and
-executed from `RamStart`), so the policy is not active in it; a
-firmware that enforces it would need the vector page allocated as
-`EfiLoaderCode`, which has not been exercised.
+Open question: INTID 27 still arrives on hvf after `DisableInterrupt(27)`
+but not on TCG. It is unexplained, and the pinned tamago fork may be at
+fault, since `gic.Init` does not clear the redistributor PPI enables.
+
+edk2's NX policy (`PcdDxeNxMemoryProtectionPolicy`, ArmVirt.dsc.inc, value
+`0x...7FD5`) sets the bit of `EfiLoaderData` and leaves the one of
+`EfiLoaderCode` clear. So `cpuinit_arm64.s` types the page that holds the
+vector table (the first page of the heap block, `RamStart`) as
+`EfiLoaderCode`: it allocates the block as `EfiLoaderData`, frees its first
+page and allocates that page again at the same address as `EfiLoaderCode`.
+The heap proper stays one `EfiLoaderData` block starting one page above.
+Booted on hvf and TCG `neoverse-n1` with this layout: vectors are
+installed and fetched, the timer IRQ is delivered. The firmware used here
+does not enforce the policy, so the re-type is not shown to be necessary
+on it, only not to break it.
 
 An earlier revision of this README documented a build-pipeline
 mislabel — `BOOTRISCV64.EFI` rodata contained `tamago/amd64` instead
