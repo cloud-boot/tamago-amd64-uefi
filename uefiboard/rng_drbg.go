@@ -47,8 +47,8 @@ func (d *chachaDRBG) seed(s []byte) error {
 	}
 	var a [rngSeedLen]byte
 	var or byte
-	for i, b := range s {
-		a[i] = b
+	copy(a[:], s)
+	for _, b := range a {
 		or |= b
 	}
 	if or == 0 {
