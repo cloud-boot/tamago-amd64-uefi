@@ -102,9 +102,42 @@ func TestRngGetRNGGo_NilEntropy(t *testing.T) {
 	defer func() { rngEntropy = saved }()
 
 	buf := make([]byte, 4)
-	st := rngGetRNGGo(this, 0, 4, addr(pin(&buf[0])))
+	st := rngEFISuccess
+	func() {
+		// A missing guard calls a nil func; report that as a failed
+		// assertion on the status rather than a crash.
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("nil entropy source was called (%v): status must be EFI_DEVICE_ERROR", r)
+			}
+		}()
+		st = rngGetRNGGo(this, 0, 4, addr(pin(&buf[0])))
+	}()
 	if st != rngEFIDeviceError {
 		t.Errorf("expected EFI_DEVICE_ERROR when entropy is nil, got %#x", st)
+	}
+}
+
+// A zero length with a valid buffer and a live publisher must be refused
+// (Protocol/Rng.h: RNGValueLength is the size of the buffer; nothing to
+// fill) and must not reach the entropy source.
+func TestRngGetRNGGo_ZeroLengthValidBuffer(t *testing.T) {
+	resetRNGRegistry()
+	this := uintptr(0xfeedf00d)
+	rngRegistry[0] = rngEntry{proto: this}
+
+	saved := rngEntropy
+	called := false
+	rngEntropy = func(buf uintptr, n uintptr) uintptr { called = true; return n }
+	defer func() { rngEntropy = saved }()
+
+	buf := make([]byte, 4)
+	st := rngGetRNGGo(this, 0, 0, addr(pin(&buf[0])))
+	if st != rngEFIInvalidParameter {
+		t.Errorf("zero length: got %#x, want EFI_INVALID_PARAMETER", st)
+	}
+	if called {
+		t.Error("zero length reached the entropy source")
 	}
 }
 
