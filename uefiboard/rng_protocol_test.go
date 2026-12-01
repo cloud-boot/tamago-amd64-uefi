@@ -125,47 +125,56 @@ func TestRngGetRNGGo_ShortRead(t *testing.T) {
 
 	buf := make([]byte, 16)
 	st := rngGetRNGGo(this, 0, 16, addr(pin(&buf[0])))
-	if st != rngEFIDeviceError {
-		t.Errorf("expected EFI_DEVICE_ERROR on short read, got %#x", st)
+	if st != rngEFINotReady {
+		t.Errorf("expected EFI_NOT_READY on short read, got %#x", st)
 	}
 }
 
-func TestRngGetInfoGo_SizeQuery(t *testing.T) {
+// Any non-NULL algorithm is refused: nothing is advertised, and the stream
+// is not one of the algorithms edk2 names.
+func TestRngGetRNGGo_NonNullAlgorithmUnsupported(t *testing.T) {
 	resetRNGRegistry()
-	this := uintptr(0x10101010)
+	this := uintptr(0x1badcafe)
 	rngRegistry[0] = rngEntry{proto: this}
 
-	// Size-query: listSize = 0, listPtr NULL.
-	var size uintptr = 0
-	st := rngGetInfoGo(this, addr(pin(&size)), 0)
-	const wantStatus uintptr = 0x8000000000000005 // EFI_BUFFER_TOO_SMALL
-	if st != wantStatus {
-		t.Errorf("expected EFI_BUFFER_TOO_SMALL, got %#x", st)
+	buf := make([]byte, 16)
+	rawGUID := [16]byte{0xd7, 0x76, 0x31, 0xe4, 0xe8, 0xb6, 0x27, 0x48,
+		0xb7, 0x84, 0x7f, 0xfd, 0xc4, 0xb6, 0x85, 0x61}
+	st := rngGetRNGGo(this, addr(pin(&rawGUID[0])), 16, addr(pin(&buf[0])))
+	if st != rngEFIUnsupported {
+		t.Errorf("expected EFI_UNSUPPORTED for a non-NULL algorithm, got %#x", st)
 	}
-	if size != 16 {
-		t.Errorf("expected size = 16, got %d", size)
+	for i, b := range buf {
+		if b != 0 {
+			t.Fatalf("buffer written on refusal at %d", i)
+		}
+	}
+	// NULL still works.
+	if st := rngGetRNGGo(this, 0, 16, addr(pin(&buf[0]))); st != rngEFISuccess {
+		t.Errorf("NULL algorithm: got %#x, want success", st)
 	}
 }
 
-func TestRngGetInfoGo_Success(t *testing.T) {
+// GetInfo advertises no algorithm: an empty list, SUCCESS, size 0, buffer
+// untouched (in particular no RAW GUID, which would be false).
+func TestRngGetInfoGo_EmptyList(t *testing.T) {
 	resetRNGRegistry()
 	this := uintptr(0x20202020)
 	rngRegistry[0] = rngEntry{proto: this}
 
 	buf := make([]byte, 16)
 	var size uintptr = 16
-	st := rngGetInfoGo(this, addr(pin(&size)),
-		addr(pin(&buf[0])))
+	st := rngGetInfoGo(this, addr(pin(&size)), addr(pin(&buf[0])))
 	if st != rngEFISuccess {
 		t.Fatalf("expected EFI_SUCCESS, got %#x", st)
 	}
-	if size != 16 {
-		t.Errorf("expected size = 16, got %d", size)
+	if size != 0 {
+		t.Errorf("expected size = 0, got %d", size)
 	}
-	// First byte should be 0xd7 (Data1 LE byte 0 of
-	// e43176d7-... per EFI_RNG_ALGORITHM_RAW).
-	if buf[0] != 0xd7 {
-		t.Errorf("buf[0] = %#x, want 0xd7 (RAW algorithm GUID first byte)", buf[0])
+	for i, b := range buf {
+		if b != 0 {
+			t.Fatalf("GetInfo wrote byte %d (%#x): no algorithm may be advertised", i, b)
+		}
 	}
 }
 

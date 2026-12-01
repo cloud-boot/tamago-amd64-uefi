@@ -81,7 +81,8 @@ func nanotime() int64 {
 var bootDRBG chachaDRBG
 
 // efiRNGGetRNGOffset is the offset of GetRNG in EFI_RNG_PROTOCOL
-// (UEFI 2.10, "Secure Technologies" chapter): { GetInfo (0), GetRNG (8) }.
+// : { GetInfo (0), GetRNG (8) } (edk2-stable202408
+// MdePkg/Include/Protocol/Rng.h:146-149).
 const efiRNGGetRNGOffset = 8
 
 func rngRefuse(why string) {
@@ -119,22 +120,47 @@ func initRNG() {
 		rngRefuse("LocateProtocol failed\n")
 		return
 	}
-	var seed [rngSeedLen]byte
+	// Two successive GetRNG calls: equal outputs mean a stuck source.
+	var a, b [rngSeedLen]byte
 	// efiCall takes the ADDRESS of the function-pointer slot and loads
 	// the pointer itself (see eficall_arm64.s).
 	fn := iface + efiRNGGetRNGOffset
-	st = efiCall(fn, iface, 0, rngSeedLen,
-		uint64(uintptr(unsafe.Pointer(&seed[0]))), 0, 0)
-	if st != efiSuccess {
-		rngRefuse("GetRNG failed\n")
+	for _, p := range [...]*[rngSeedLen]byte{&a, &b} {
+		st = efiCall(fn, iface, 0, rngSeedLen,
+			uint64(uintptr(unsafe.Pointer(&p[0]))), 0, 0)
+		if st != efiSuccess {
+			rngRefuse("GetRNG failed\n")
+			return
+		}
+	}
+	// Local counters are mixed in too (see deriveSeed): CNTPCT always, RNDR
+	// when ID_AA64ISAR0_EL1.RNDR says FEAT_RNG is implemented and a read
+	// succeeds.
+	var rv uint64
+	haveRNDR := false
+	if rndrPresent() {
+		rv, haveRNDR = rdrndr()
+	}
+	seed, err := deriveSeed(a, b, rdcntpct(), rv, haveRNDR)
+	if err != nil {
+		if err == errRNGRepeat {
+			rngRefuse("GetRNG returned the same bytes twice\n")
+		} else {
+			rngRefuse("firmware returned an all-zero seed\n")
+		}
 		return
 	}
 	if bootDRBG.seed(seed[:]) != nil {
-		rngRefuse("firmware returned an all-zero seed\n")
+		rngRefuse("derived seed rejected\n")
 		return
 	}
-	seed = [rngSeedLen]byte{}
+	a, b, seed = [rngSeedLen]byte{}, [rngSeedLen]byte{}, [rngSeedLen]byte{}
 }
+
+// rndrPresent reports ID_AA64ISAR0_EL1.RNDR != 0; rdrndr reads RNDR.
+// Defined in board_arm64.s.
+func rndrPresent() bool
+func rdrndr() (uint64, bool)
 
 //go:linkname getRandomData runtime/goos.GetRandomData
 func getRandomData(b []byte) {

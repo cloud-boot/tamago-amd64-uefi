@@ -23,7 +23,7 @@
 // working software-only implementation; see
 // tamago-pie/src/crypto/rand/rand.go). We seed our own per-call
 // buffer fill via `rand.Read` and surface a short-read as
-// EFI_DEVICE_ERROR.
+// EFI_NOT_READY (edk2-stable202408 Protocol/Rng.h:128-129).
 
 //go:build tamago && (amd64 || arm64 || loong64 || riscv64)
 

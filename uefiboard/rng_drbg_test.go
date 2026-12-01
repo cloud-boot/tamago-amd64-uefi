@@ -2,6 +2,7 @@ package uefiboard
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"testing"
 )
 
@@ -41,6 +42,88 @@ func TestDRBGSeedValidation(t *testing.T) {
 	}
 	if err := d.seed(seedBytes(1)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Known answer: the wrapper's stream is exactly the standard library's
+// ChaCha8 for the same seed, nothing more, nothing less.
+func TestDRBGMatchesStdlibChaCha8(t *testing.T) {
+	var seed [rngSeedLen]byte
+	copy(seed[:], seedBytes(7))
+	var d chachaDRBG
+	if err := d.seed(seed[:]); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 300)
+	if !d.read(got) {
+		t.Fatal("seeded read refused")
+	}
+	want := make([]byte, 300)
+	rand.NewChaCha8(seed).Read(want)
+	if !bytes.Equal(got, want) {
+		t.Fatal("wrapper output differs from rand.NewChaCha8(seed).Read")
+	}
+}
+
+func fw(fill byte) [rngSeedLen]byte {
+	var a [rngSeedLen]byte
+	copy(a[:], seedBytes(fill))
+	return a
+}
+
+func TestDeriveSeedRefusals(t *testing.T) {
+	var zero [rngSeedLen]byte
+	if _, err := deriveSeed(zero, fw(1), 1, 2, true); err != errRNGSeedZero {
+		t.Fatalf("zero first output: got %v", err)
+	}
+	if _, err := deriveSeed(fw(1), zero, 1, 2, true); err != errRNGSeedZero {
+		t.Fatalf("zero second output: got %v", err)
+	}
+	if _, err := deriveSeed(fw(1), fw(1), 1, 2, true); err != errRNGRepeat {
+		t.Fatalf("equal outputs: got %v, want errRNGRepeat", err)
+	}
+	if _, err := deriveSeed(fw(1), fw(2), 1, 2, true); err != nil {
+		t.Fatalf("good outputs refused: %v", err)
+	}
+}
+
+// Every input moves the seed: both firmware outputs, order, CNTPCT, the
+// RNDR value and its presence flag.
+func TestDeriveSeedMixesEveryInput(t *testing.T) {
+	base, err := deriveSeed(fw(1), fw(2), 10, 20, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, _ := deriveSeed(fw(1), fw(2), 10, 20, true)
+	if base != same {
+		t.Fatal("not deterministic")
+	}
+	variants := map[string][rngSeedLen]byte{}
+	add := func(name string, a, b [rngSeedLen]byte, c, r uint64, h bool) {
+		s, err := deriveSeed(a, b, c, r, h)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		variants[name] = s
+	}
+	add("a", fw(3), fw(2), 10, 20, true)
+	add("b", fw(1), fw(3), 10, 20, true)
+	add("swap", fw(2), fw(1), 10, 20, true)
+	add("cntpct", fw(1), fw(2), 11, 20, true)
+	add("rndr", fw(1), fw(2), 10, 21, true)
+	add("flag", fw(1), fw(2), 10, 20, false)
+	for name, s := range variants {
+		if s == base {
+			t.Errorf("changing %s did not change the seed", name)
+		}
+	}
+}
+
+func TestDeriveSeedNoAllocation(t *testing.T) {
+	a, b := fw(1), fw(2)
+	n := testing.AllocsPerRun(100, func() { _, _ = deriveSeed(a, b, 1, 2, true) })
+	if n != 0 {
+		t.Fatalf("deriveSeed allocates %v times; it runs before the Go heap exists", n)
 	}
 }
 
@@ -136,9 +219,21 @@ func TestRNGPoolDrains(t *testing.T) {
 		}
 	})
 	out := make([]byte, rngPoolSize+10)
-	n := p.take(addr(pin(&out[0])), uintptr(len(out)))
-	if n != rngPoolSize {
-		t.Fatalf("drained pool served %d, want %d", n, rngPoolSize)
+	// Too large: all-or-nothing, nothing written, nothing consumed.
+	if n := p.take(addr(pin(&out[0])), uintptr(len(out))); n != 0 {
+		t.Fatalf("oversized request served %d bytes, want 0", n)
+	}
+	for i, b := range out {
+		if b != 0 {
+			t.Fatalf("refused request wrote byte %d", i)
+		}
+	}
+	if p.pos != 0 {
+		t.Fatalf("refused request consumed %d pool bytes", p.pos)
+	}
+	// The whole pool is still servable, then empty.
+	if n := p.take(addr(pin(&out[0])), rngPoolSize); n != rngPoolSize {
+		t.Fatalf("full pool served %d, want %d", n, rngPoolSize)
 	}
 	if m := p.take(addr(pin(&out[0])), 1); m != 0 {
 		t.Fatalf("empty pool served %d more bytes", m)

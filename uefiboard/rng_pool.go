@@ -6,8 +6,8 @@
 // rng_protocol_tamago.go), so it cannot drive the seeded generator. The
 // pool is filled from that generator while still in ordinary Go context
 // (PublishRNG), and the callback only copies out of it and erases what it
-// served. A drained pool returns a short count, which GetRNG reports as an
-// error: no byte is ever repeated and none is predictable.
+// served. A request the pool cannot satisfy in full gets nothing and GetRNG
+// reports EFI_NOT_READY: no byte is ever repeated and none is predictable.
 
 package uefiboard
 
@@ -28,16 +28,20 @@ func (p *rngPool) fill(src func([]byte)) {
 	p.pos = 0
 }
 
-// take copies up to n unserved bytes to buf, zeroes them in the pool and
-// returns how many it copied (less than n only when the pool is drained).
+// take is all-or-nothing: it copies exactly n unserved bytes to buf, zeroes
+// them in the pool and returns n, or, when fewer than n remain, returns 0
+// without writing buf or consuming any pool byte (the caller reports
+// EFI_NOT_READY and a smaller request can still be served).
 //
 //go:nosplit
 func (p *rngPool) take(buf, n uintptr) uintptr {
-	var i uintptr
-	for i = 0; i < n && p.pos < rngPoolSize; i++ {
+	if n > rngPoolSize-p.pos {
+		return 0
+	}
+	for i := uintptr(0); i < n; i++ {
 		*(*byte)(unsafe.Pointer(buf + i)) = p.buf[p.pos]
 		p.buf[p.pos] = 0
 		p.pos++
 	}
-	return i
+	return n
 }

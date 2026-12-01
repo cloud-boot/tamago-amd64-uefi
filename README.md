@@ -108,33 +108,47 @@ with `Bloc == RamStart` that write corrupted the first heap allocations.
 Boot matrix (AAVMF `edk2-stable202408`, QEMU 11.1.3, Apple M4 Max,
 `-machine virt,gic-version=3`):
 
-| accel / cpu | hello | CurrentEL | vectors + timer IRQ | data abort handled |
+| accel / cpu | hello | CurrentEL | vectors + timer IRQ | data abort reaches the framework handler |
 | --- | --- | --- | --- | --- |
-| hvf `-cpu host` | yes | 1 | our physical timer INTID 30: yes; also INTID 27 (the firmware's virtual timer, not ours; it keeps arriving although `elprobe` masks it) | yes (EC 0x25) |
-| TCG `neoverse-n1` | yes | 1 | our physical timer INTID 30: yes; no other INTID | yes (EC 0x25) |
+| hvf `-cpu host` | yes | 1 | our physical timer INTID 30: yes; also INTID 27 (the firmware's virtual timer, not ours; it keeps arriving although `elprobe` masks it) | yes (EC 0x25 goes to `DefaultExceptionHandler`, then panic) |
+| TCG `neoverse-n1` | yes | 1 | our physical timer INTID 30: yes; no other INTID | yes (EC 0x25 goes to `DefaultExceptionHandler`, then panic) |
 | TCG `cortex-a72` | yes | not run | not run | not run |
 
-edk2 builds with `PcdDxeNxMemoryProtectionPolicy` (ArmVirt.dsc.inc)
-make `EfiLoaderData` non-executable; the vector table lives in such a
-page. On this firmware build no fault occurs (vectors are fetched and
-executed from `RamStart`), so the policy is not active in it; a
-firmware that enforces it would need the vector page allocated as
-`EfiLoaderCode`, which has not been exercised.
+Open question: INTID 27 still arrives on hvf after `DisableInterrupt(27)`
+but not on TCG. It is unexplained, and the pinned tamago fork may be at
+fault, since `gic.Init` does not clear the redistributor PPI enables.
+
+edk2's NX policy (`PcdDxeNxMemoryProtectionPolicy`, ArmVirt.dsc.inc, value
+`0x...7FD5`) sets the bit of `EfiLoaderData` and leaves the one of
+`EfiLoaderCode` clear. So `cpuinit_arm64.s` types the page that holds the
+vector table (the first page of the heap block, `RamStart`) as
+`EfiLoaderCode`: it allocates the block as `EfiLoaderData`, frees its first
+page and allocates that page again at the same address as `EfiLoaderCode`.
+The heap proper stays one `EfiLoaderData` block starting one page above.
+Booted on hvf and TCG `neoverse-n1` with this layout: vectors are
+installed and fetched, the timer IRQ is delivered. The firmware used here
+does not enforce the policy, so the re-type is not shown to be necessary
+on it, only not to break it.
 
 #### arm64 randomness: EFI_RNG_PROTOCOL or no boot
 
 The Go runtime's random bytes (map hash seeds, `math/rand`) come from a
 `math/rand/v2.ChaCha8` (the standard library's chacha8rand, no local
 cipher code; `uefiboard/rng_drbg.go`, fuzzed for chunk-independence). It is
-seeded once, in `goos.InitRNG` while boot services are alive, with 32 bytes
-from `EFI_RNG_PROTOCOL.GetRNG(This, NULL, 32, buf)`; NULL selects the
-driver's default algorithm and `GetInfo` is slot 0, `GetRNG` slot 1
-(edk2 `MdePkg/Include/Guid/Rng.h:105-144`, copy in
-`uefi-spec/edk2-MdePkg-Include-Guid-Rng.h`; GUID in
-`Protocol/Rng.h`). The protocol is found with `gBS->LocateProtocol`. If the protocol is
-absent, `GetRNG` fails, or the seed is all zero, the image prints why and
-exits to the firmware with `EFI_UNSUPPORTED` instead of running on a
-predictable seed.
+seeded once, in `goos.InitRNG` while boot services are alive. The board
+calls `EFI_RNG_PROTOCOL.GetRNG(This, NULL, 32, buf)` twice (NULL selects the
+driver's default algorithm; `GetInfo` is slot 0, `GetRNG` slot 1; see
+[`Protocol/Rng.h:111-140`](https://github.com/tianocore/edk2/blob/edk2-stable202408/MdePkg/Include/Protocol/Rng.h#L111-L140)
+and the struct at
+[L146-L149](https://github.com/tianocore/edk2/blob/edk2-stable202408/MdePkg/Include/Protocol/Rng.h#L146-L149)),
+and hashes both outputs with CNTPCT_EL0 and, when
+`ID_AA64ISAR0_EL1.RNDR` reports FEAT_RNG, an `RNDR` read, through SHA-256
+(`deriveSeed`, `uefiboard/rng_drbg.go`). The protocol is found with
+`gBS->LocateProtocol`. If the protocol is absent, `GetRNG` fails, either
+output is all zero, or the two outputs are equal (a stuck source), the image
+prints why and exits to the firmware with `EFI_UNSUPPORTED` instead of
+running on a predictable seed. The counters add nothing against a hostile
+firmware; they keep a weak but not constant one from seeding two boots alike.
 
 AAVMF on `virt` has no RNG source by default: under hvf its `RngDxe`
 cannot initialise (`ArmTrngLib could not be correctly initialized`), so
@@ -151,13 +165,20 @@ Measured on hvf: without the device the refusal message above and
 `elprobe: runtime random` values. The EFI_RNG_PROTOCOL the board
 *publishes* to chain-loaded kernels (`rng_protocol_tamago.go`) serves bytes
 from a 4096-byte pool filled from the seeded generator (`crypto/rand`) when
-`PublishRNG` runs; served bytes are erased and a drained pool answers with
-an error status (`rng_pool.go`). The riscv64 and loong64 boards keep their
-old generators.
+`PublishRNG` runs; served bytes are erased. A request the remaining pool
+cannot serve whole answers `EFI_NOT_READY` (`Protocol/Rng.h:128-129`) with the
+buffer untouched and no pool byte spent. `GetRNG` returns `EFI_UNSUPPORTED`
+for any non-NULL algorithm and `GetInfo` lists no algorithm: ChaCha8 is none
+of the named SP800-90 or X9.31 algorithms and is not raw entropy, so
+nothing beyond the NULL default is advertised (`rng_pool.go`,
+`rng_protocol.go`). The riscv64 and loong64 boards keep their old
+generators. The arm64 smoke and live scripts under `internal/` now pass
+`-device virtio-rng-pci`; without it the image refuses to boot.
 
 The UEFI specification chapter itself could not be fetched (HTTP 403 from
 uefi.org); GUID, slot order and the NULL-algorithm meaning above are
-checked against the edk2 reference headers, not the specification text.
+checked against the edk2 reference header at tag `edk2-stable202408`, not
+the specification text.
 
 An earlier revision of this README documented a build-pipeline
 mislabel — `BOOTRISCV64.EFI` rodata contained `tamago/amd64` instead

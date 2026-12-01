@@ -21,9 +21,12 @@
 
 // EFI_BOOT_SERVICES field offsets (UEFI 2.10 §4.2)
 #define EFI_BS_ALLOCATEPAGES   40
+#define EFI_BS_FREEPAGES       48
 
 // EFI_ALLOCATE_TYPE / EFI_MEMORY_TYPE enums (UEFI 2.10 §7.2)
 #define EFI_ALLOCATE_ANY_PAGES  0
+#define EFI_ALLOCATE_ADDRESS    2
+#define EFI_LOADER_CODE         1
 #define EFI_LOADER_DATA         2
 
 TEXT cpuinit(SB),NOSPLIT|NOFRAME,$0
@@ -54,6 +57,30 @@ TEXT cpuinit(SB),NOSPLIT|NOFRAME,$0
 	// Anything else is unsafe to continue with — Boot Services is our
 	// only path to writable memory beyond the image and we have no
 	// fallback console at this point.
+	CBNZ	R0, allocFail
+
+	// Re-type the first page as EfiLoaderCode: it holds the exception
+	// vector table CPU.Init writes at RamStart, and edk2's NX policy
+	// (PcdDxeNxMemoryProtectionPolicy) marks EfiLoaderData non-executable
+	// but leaves EfiLoaderCode executable. The heap above stays LoaderData.
+	// FreePages(heapBase, 1), then AllocatePages(AllocateAddress,
+	// EfiLoaderCode, 1, &heapBase) on the very page just freed.
+	MOVD	·systemTable(SB), R10
+	MOVD	EFI_ST_BOOTSERVICES(R10), R10
+	MOVD	EFI_BS_FREEPAGES(R10), R11
+	MOVD	·heapBase(SB), R0
+	MOVD	$1, R1
+	BL	(R11)
+	CBNZ	R0, allocFail
+
+	MOVD	·systemTable(SB), R10
+	MOVD	EFI_ST_BOOTSERVICES(R10), R10
+	MOVD	EFI_BS_ALLOCATEPAGES(R10), R11
+	MOVD	$EFI_ALLOCATE_ADDRESS, R0
+	MOVD	$EFI_LOADER_CODE, R1
+	MOVD	$1, R2
+	MOVD	$·heapBase(SB), R3
+	BL	(R11)
 	CBNZ	R0, allocFail
 
 	// Wire RamStart + Bloc to the allocated base. Setting both makes

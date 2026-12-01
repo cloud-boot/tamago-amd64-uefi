@@ -118,6 +118,7 @@ case "$ARCH" in
     arm64)
         QEMU_ARGS=(
             -machine virt -cpu max -m 4096 -display none -no-reboot
+            -device virtio-rng-pci
             -bios "$FW_CODE"
             -drive "file=$ESP,format=raw,if=none,id=esp"
             -device "virtio-blk-pci,drive=esp"

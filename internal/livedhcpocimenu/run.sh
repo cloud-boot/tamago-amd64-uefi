@@ -136,6 +136,7 @@ echo "[live-dhcpocimenu:$ARCH] publishing $HCL_PATH to $OCI_REF" >&2
 #    is a supported configuration the M9.1 code still handles.
 QEMU_ARGS=(
     -machine virt -cpu cortex-a72 -m 4096
+    -device virtio-rng-pci
     -display none -no-reboot
     -bios "$FW_CODE"
     -drive "file=$ESP,format=raw,if=none,id=esp"

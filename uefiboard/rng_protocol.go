@@ -178,6 +178,7 @@ const (
 	rngEFIInvalidParameter uintptr = 0x8000000000000002
 	rngEFIUnsupported      uintptr = 0x8000000000000003
 	rngEFIDeviceError      uintptr = 0x8000000000000007
+	rngEFINotReady         uintptr = 0x8000000000000006
 	rngEFINotFound         uintptr = 0x800000000000000E
 )
 
@@ -193,11 +194,14 @@ const (
 //	     valuePtr    = UINT8*, buffer to fill (must be non-NULL when valueLength > 0)
 //	out: uintptr EFI_STATUS.
 //
-// We accept any alg (including NULL); the underlying entropy
-// source is the same regardless. The Linux EFI-stub always passes
-// a NULL alg pointer + a small length (16 bytes for KASLR seed,
-// 32 for the kernel-entropy initial seed). EDK2's RngDxe behaves
-// identically (any-alg is a no-op selector).
+// Only the default algorithm (alg == NULL) is served: the source is a
+// ChaCha8 stream, which is none of the algorithms edk2 names
+// (Protocol/Rng.h:37-78), and GetInfo advertises none, so a non-NULL
+// alg is EFI_UNSUPPORTED (Protocol/Rng.h:124-125). Citations are lines
+// of https://github.com/tianocore/edk2/blob/edk2-stable202408/MdePkg/Include/Protocol/Rng.h
+// (GetRNG: L111-L140). The Linux EFI-stub always passes a NULL alg
+// pointer + a small length (16 bytes for KASLR seed, 32 for the
+// kernel-entropy initial seed).
 //
 // MUST be //go:nosplit (no stack growth) because the firmware
 // entered us on its own stack with no usable Go scheduler state.
@@ -207,8 +211,9 @@ const (
 //
 //go:nosplit
 func rngGetRNGGo(this, alg, valueLength, valuePtr uintptr) uintptr {
-	_ = alg // any-alg is accepted; semantics are identical for our source.
-
+	if alg != 0 {
+		return rngEFIUnsupported
+	}
 	if valueLength == 0 {
 		return rngEFIInvalidParameter
 	}
@@ -240,20 +245,26 @@ func rngGetRNGGo(this, alg, valueLength, valuePtr uintptr) uintptr {
 
 	// Fill the firmware-provided buffer with random bytes from
 	// our source. The source returns the number of bytes actually
-	// written; on short reads we report EFI_DEVICE_ERROR per
-	// UEFI 2.10 §37.5 GetRNG return values.
+	// written. A short read means the pool cannot satisfy the length:
+	// EFI_NOT_READY, "There is not enough random data available to
+	// satisfy the length requested" (edk2 Protocol/Rng.h:128-129). The
+	// source is all-or-nothing, so nothing was written or consumed.
 	written := rngEntropy(valuePtr, valueLength)
 	if written != valueLength {
-		return rngEFIDeviceError
+		return rngEFINotReady
 	}
 	return rngEFISuccess
 }
 
 // rngGetInfoGo is the Go-side handler for EFI_RNG_PROTOCOL.GetInfo.
-// We advertise a single algorithm (the EFI_RNG_ALGORITHM_RAW GUID)
-// — that's the conventional "no preference, give me uniform random
-// bytes" identifier UEFI consumers fall back to when GetRNG is
-// called with a NULL algorithm pointer.
+// The list is EMPTY, on purpose. The bytes served are a ChaCha8
+// stream seeded from the firmware RNG, which matches none of the
+// identifiers edk2 defines (SP800-90 Hash/HMAC/CTR-256, X9.31 3DES/AES,
+// RAW, ARM_RNDR; Protocol/Rng.h:37-78 at tag edk2-stable202408).
+// Advertising RAW would be false (it means entropy taken directly from
+// the source, Protocol/Rng.h:62-69) and so would an SP800-90 name. The
+// default algorithm remains reachable with a NULL pointer in GetRNG,
+// and any non-NULL algorithm is EFI_UNSUPPORTED there.
 //
 // Calling convention (Go ABI0):
 //
@@ -267,24 +278,13 @@ func rngGetRNGGo(this, alg, valueLength, valuePtr uintptr) uintptr {
 //	out: uintptr EFI_STATUS.
 //
 // The Linux EFI-stub does NOT call GetInfo — it goes straight to
-// GetRNG with a NULL alg pointer. We still implement GetInfo for
-// spec-compliance (a strict consumer would refuse to GetRNG against
-// a protocol whose GetInfo returns nothing).
+// GetRNG with a NULL alg pointer.
 //
 //go:nosplit
 func rngGetInfoGo(this, listSize, listPtr uintptr) uintptr {
 	if listSize == 0 {
 		return rngEFIInvalidParameter
 	}
-	// Required size for our single-algorithm list: one EFI_GUID
-	// = 16 bytes.
-	const need uintptr = 16
-	have := *(*uintptr)(unsafe.Pointer(listSize))
-	if listPtr == 0 || have < need {
-		*(*uintptr)(unsafe.Pointer(listSize)) = need
-		return 0x8000000000000005 // EFI_BUFFER_TOO_SMALL
-	}
-
 	// Confirm `this` is a live publisher (mirror rngGetRNGGo).
 	found := false
 	for i := 0; i < rngRegistrySize; i++ {
@@ -297,20 +297,8 @@ func rngGetInfoGo(this, listSize, listPtr uintptr) uintptr {
 		return rngEFINotFound
 	}
 
-	// Write the EFI_RNG_ALGORITHM_RAW GUID into the caller buffer.
-	// Source: MdePkg/Include/Protocol/Rng.h —
-	//   EFI_RNG_ALGORITHM_RAW = e43176d7-b6e8-4827-b784-7ffdc4b68561
-	// Encoded as RFC 4122 mixed-endian (Data1/Data2/Data3 LE,
-	// Data4 raw).
-	rawGUID := [16]byte{
-		0xd7, 0x76, 0x31, 0xe4, // Data1 LE
-		0xe8, 0xb6, // Data2 LE
-		0x27, 0x48, // Data3 LE
-		0xb7, 0x84, 0x7f, 0xfd, 0xc4, 0xb6, 0x85, 0x61, // Data4 raw
-	}
-	for i := uintptr(0); i < 16; i++ {
-		*(*byte)(unsafe.Pointer(listPtr + i)) = rawGUID[i]
-	}
-	*(*uintptr)(unsafe.Pointer(listSize)) = need
+	// Zero elements, zero bytes: nothing is written to listPtr.
+	_ = listPtr
+	*(*uintptr)(unsafe.Pointer(listSize)) = 0
 	return rngEFISuccess
 }
