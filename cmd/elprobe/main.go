@@ -13,6 +13,9 @@
 //
 // Each step prints a marker BEFORE it runs, so a hang shows where it stopped.
 // The board does not call CPU.Init itself; this probe is the only caller.
+
+//go:build tamago && arm64 && keepmmu
+
 package main
 
 import (
