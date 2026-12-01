@@ -53,11 +53,13 @@ func TestDRBGSeedValidation(t *testing.T) {
 		t.Fatal("zero seed left the generator seeded")
 	}
 	// Non-zero, so only the length check can refuse them.
-	if err := d.seed(seedBytes(1)[:16]); err == nil || err == errRNGSeedZero {
-		t.Fatalf("short seed: got %v, want a length error", err)
-	}
+	// Long first: without the guard it is silently accepted (an assertion
+	// failure), while a short one would panic on the index instead.
 	if err := d.seed(append(seedBytes(1), 1)); err == nil || err == errRNGSeedZero {
 		t.Fatalf("long seed: got %v, want a length error", err)
+	}
+	if err := d.seed(seedBytes(1)[:16]); err == nil || err == errRNGSeedZero {
+		t.Fatalf("short seed: got %v, want a length error", err)
 	}
 	if err := d.seed(seedBytes(1)); err != nil {
 		t.Fatal(err)
