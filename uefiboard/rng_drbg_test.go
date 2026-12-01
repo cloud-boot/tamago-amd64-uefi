@@ -220,9 +220,16 @@ func TestRNGPoolDrains(t *testing.T) {
 	})
 	out := make([]byte, rngPoolSize+10)
 	// Too large: all-or-nothing, nothing written, nothing consumed.
-	if n := p.take(addr(pin(&out[0])), uintptr(len(out))); n != 0 {
-		t.Fatalf("oversized request served %d bytes, want 0", n)
-	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("oversized request is not refused up front, it ran off the pool: %v", r)
+			}
+		}()
+		if n := p.take(addr(pin(&out[0])), uintptr(len(out))); n != 0 {
+			t.Fatalf("oversized request served %d bytes, want 0", n)
+		}
+	}()
 	for i, b := range out {
 		if b != 0 {
 			t.Fatalf("refused request wrote byte %d", i)
