@@ -130,6 +130,57 @@ installed and fetched, the timer IRQ is delivered. The firmware used here
 does not enforce the policy, so the re-type is not shown to be necessary
 on it, only not to break it.
 
+#### arm64 randomness: EFI_RNG_PROTOCOL or no boot
+
+The Go runtime's random bytes (map hash seeds, `math/rand`) come from a
+`math/rand/v2.ChaCha8` (the standard library's chacha8rand, no local
+cipher code; `uefiboard/rng_drbg.go`, fuzzed for chunk-independence). It is
+seeded once, in `goos.InitRNG` while boot services are alive. The board
+calls `EFI_RNG_PROTOCOL.GetRNG(This, NULL, 32, buf)` twice (NULL selects the
+driver's default algorithm; `GetInfo` is slot 0, `GetRNG` slot 1; see
+[`Protocol/Rng.h:111-140`](https://github.com/tianocore/edk2/blob/edk2-stable202408/MdePkg/Include/Protocol/Rng.h#L111-L140)
+and the struct at
+[L146-L149](https://github.com/tianocore/edk2/blob/edk2-stable202408/MdePkg/Include/Protocol/Rng.h#L146-L149)),
+and hashes both outputs with CNTPCT_EL0 and, when
+`ID_AA64ISAR0_EL1.RNDR` reports FEAT_RNG, an `RNDR` read, through SHA-256
+(`deriveSeed`, `uefiboard/rng_drbg.go`). The protocol is found with
+`gBS->LocateProtocol`. If the protocol is absent, `GetRNG` fails, either
+output is all zero, or the two outputs are equal (a stuck source), the image
+prints why and exits to the firmware with `EFI_UNSUPPORTED` instead of
+running on a predictable seed. The counters add nothing against a hostile
+firmware; they keep a weak but not constant one from seeding two boots alike.
+
+AAVMF on `virt` has no RNG source by default: under hvf its `RngDxe`
+cannot initialise (`ArmTrngLib could not be correctly initialized`), so
+`LocateProtocol` fails and the image refuses. Add a virtio RNG device and
+edk2's `VirtioRngDxe` publishes the protocol:
+
+```
+qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host \
+  -device virtio-rng-pci ...
+```
+
+Measured on hvf: without the device the refusal message above and
+`Unsupported` from BdsDxe; with it two boots print different
+`elprobe: runtime random` values. The EFI_RNG_PROTOCOL the board
+*publishes* to chain-loaded kernels (`rng_protocol_tamago.go`) serves bytes
+from a 4096-byte pool filled from the seeded generator (`crypto/rand`) when
+`PublishRNG` runs; served bytes are erased. A request the remaining pool
+cannot serve whole answers `EFI_NOT_READY` (`Protocol/Rng.h:128-129`) with the
+buffer untouched and no pool byte spent. `GetRNG` returns `EFI_UNSUPPORTED`
+for any non-NULL algorithm and `GetInfo` returns `EFI_UNSUPPORTED` without a
+list (the first listed algorithm is the default, `Protocol/Rng.h:92-93`, so
+an empty list cannot be a success): ChaCha8 is none of the named SP800-90 or
+X9.31 algorithms and is not raw entropy, so nothing beyond the NULL default
+is offered (`rng_pool.go`, `rng_protocol.go`). The riscv64 and loong64 boards keep their old
+generators. The arm64 smoke and live scripts under `internal/` now pass
+`-device virtio-rng-pci`; without it the image refuses to boot.
+
+The UEFI specification chapter itself could not be fetched (HTTP 403 from
+uefi.org); GUID, slot order and the NULL-algorithm meaning above are
+checked against the edk2 reference header at tag `edk2-stable202408`, not
+the specification text.
+
 An earlier revision of this README documented a build-pipeline
 mislabel — `BOOTRISCV64.EFI` rodata contained `tamago/amd64` instead
 of `tamago/riscv64`. The root cause was a stale host `GOARCH=amd64`

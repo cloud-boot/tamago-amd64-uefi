@@ -114,6 +114,7 @@ run_one() {
     log="$work/qemu.log"
     qemu-system-aarch64 \
         -machine virt -cpu max -m 4096 \
+        -device virtio-rng-pci \
         -display none -no-reboot \
         -bios "$FW_CODE" \
         -drive "file=$esp,format=raw,if=none,id=esp" \
