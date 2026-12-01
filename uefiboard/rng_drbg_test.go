@@ -3,7 +3,6 @@ package uefiboard
 import (
 	"bytes"
 	"testing"
-	"unsafe"
 )
 
 func seedBytes(fill byte) []byte {
@@ -107,7 +106,7 @@ func TestRNGPoolServedFromSeededGenerator(t *testing.T) {
 		var p rngPool
 		p.fill(func(b []byte) { d.read(b) })
 		out := make([]byte, 32)
-		if n := p.take(uintptr(unsafe.Pointer(&out[0])), 32); n != 32 {
+		if n := p.take(addr(pin(&out[0])), 32); n != 32 {
 			t.Fatalf("took %d, want 32", n)
 		}
 		for i := 0; i < 32; i++ {
@@ -137,11 +136,11 @@ func TestRNGPoolDrains(t *testing.T) {
 		}
 	})
 	out := make([]byte, rngPoolSize+10)
-	n := p.take(uintptr(unsafe.Pointer(&out[0])), uintptr(len(out)))
+	n := p.take(addr(pin(&out[0])), uintptr(len(out)))
 	if n != rngPoolSize {
 		t.Fatalf("drained pool served %d, want %d", n, rngPoolSize)
 	}
-	if m := p.take(uintptr(unsafe.Pointer(&out[0])), 1); m != 0 {
+	if m := p.take(addr(pin(&out[0])), 1); m != 0 {
 		t.Fatalf("empty pool served %d more bytes", m)
 	}
 }
