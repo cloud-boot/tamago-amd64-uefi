@@ -121,6 +121,35 @@ executed from `RamStart`), so the policy is not active in it; a
 firmware that enforces it would need the vector page allocated as
 `EfiLoaderCode`, which has not been exercised.
 
+#### arm64 randomness: EFI_RNG_PROTOCOL or no boot
+
+The Go runtime's random bytes (map hash seeds, `math/rand`) come from a
+ChaCha20 fast-key-erasure generator (`uefiboard/rng_drbg.go`, tested
+against RFC 8439 §2.3.2, fuzzed for chunk-independence). It is seeded
+once, in `goos.InitRNG` while boot services are alive, with 32 bytes from
+`EFI_RNG_PROTOCOL.GetRNG(This, NULL, 32, buf)` (default algorithm; UEFI
+2.10 "Secure Technologies" chapter, EFI_RNG_PROTOCOL; found with `gBS->LocateProtocol`, §7.3.16). If the protocol is
+absent, `GetRNG` fails, or the seed is all zero, the image prints why and
+exits to the firmware with `EFI_UNSUPPORTED` instead of running on a
+predictable seed.
+
+AAVMF on `virt` has no RNG source by default: under hvf its `RngDxe`
+cannot initialise (`ArmTrngLib could not be correctly initialized`), so
+`LocateProtocol` fails and the image refuses. Add a virtio RNG device and
+edk2's `VirtioRngDxe` publishes the protocol:
+
+```
+qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host \
+  -device virtio-rng-pci ...
+```
+
+Measured on hvf: without the device the refusal message above and
+`Unsupported` from BdsDxe; with it two boots print different
+`elprobe: runtime random` values. The EFI_RNG_PROTOCOL the board
+*publishes* to chain-loaded kernels (`rng_protocol_tamago.go`) still uses
+its own xorshift state; the riscv64 and loong64 boards keep their old
+generators.
+
 An earlier revision of this README documented a build-pipeline
 mislabel — `BOOTRISCV64.EFI` rodata contained `tamago/amd64` instead
 of `tamago/riscv64`. The root cause was a stale host `GOARCH=amd64`

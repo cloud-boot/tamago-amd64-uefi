@@ -19,6 +19,8 @@
 package main
 
 import (
+	"hash/maphash"
+	"math/rand/v2"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -42,6 +44,9 @@ func main() {
 	cpu := &arm64.CPU{TimerOffset: 1}
 
 	println("elprobe: CurrentEL =", cpu.CurrentEL())
+	// Runtime-seeded randomness: differs per boot only if the board's
+	// GetRandomData was seeded from the firmware RNG.
+	println("elprobe: runtime random", maphash.String(maphash.MakeSeed(), "x"), rand.Uint64())
 
 	cpu.InitGenericTimers(0, 0)
 
