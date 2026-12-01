@@ -168,10 +168,11 @@ from a 4096-byte pool filled from the seeded generator (`crypto/rand`) when
 `PublishRNG` runs; served bytes are erased. A request the remaining pool
 cannot serve whole answers `EFI_NOT_READY` (`Protocol/Rng.h:128-129`) with the
 buffer untouched and no pool byte spent. `GetRNG` returns `EFI_UNSUPPORTED`
-for any non-NULL algorithm and `GetInfo` lists no algorithm: ChaCha8 is none
-of the named SP800-90 or X9.31 algorithms and is not raw entropy, so
-nothing beyond the NULL default is advertised (`rng_pool.go`,
-`rng_protocol.go`). The riscv64 and loong64 boards keep their old
+for any non-NULL algorithm and `GetInfo` returns `EFI_UNSUPPORTED` without a
+list (the first listed algorithm is the default, `Protocol/Rng.h:92-93`, so
+an empty list cannot be a success): ChaCha8 is none of the named SP800-90 or
+X9.31 algorithms and is not raw entropy, so nothing beyond the NULL default
+is offered (`rng_pool.go`, `rng_protocol.go`). The riscv64 and loong64 boards keep their old
 generators. The arm64 smoke and live scripts under `internal/` now pass
 `-device virtio-rng-pci`; without it the image refuses to boot.
 

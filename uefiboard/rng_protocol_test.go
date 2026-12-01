@@ -157,7 +157,7 @@ func TestRngGetRNGGo_NonNullAlgorithmUnsupported(t *testing.T) {
 
 // GetInfo advertises no algorithm: an empty list, SUCCESS, size 0, buffer
 // untouched (in particular no RAW GUID, which would be false).
-func TestRngGetInfoGo_EmptyList(t *testing.T) {
+func TestRngGetInfoGo_Unsupported(t *testing.T) {
 	resetRNGRegistry()
 	this := uintptr(0x20202020)
 	rngRegistry[0] = rngEntry{proto: this}
@@ -165,11 +165,11 @@ func TestRngGetInfoGo_EmptyList(t *testing.T) {
 	buf := make([]byte, 16)
 	var size uintptr = 16
 	st := rngGetInfoGo(this, addr(pin(&size)), addr(pin(&buf[0])))
-	if st != rngEFISuccess {
-		t.Fatalf("expected EFI_SUCCESS, got %#x", st)
+	if st != rngEFIUnsupported {
+		t.Fatalf("expected EFI_UNSUPPORTED, got %#x", st)
 	}
-	if size != 0 {
-		t.Errorf("expected size = 0, got %d", size)
+	if size != 16 {
+		t.Errorf("listSize modified: %d, want 16", size)
 	}
 	for i, b := range buf {
 		if b != 0 {

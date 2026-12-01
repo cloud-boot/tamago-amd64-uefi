@@ -65,10 +65,7 @@
 
 package uefiboard
 
-import (
-	"errors"
-	"unsafe"
-)
+import "errors"
 
 // EFIRngProtocolGUID
 //
@@ -257,7 +254,10 @@ func rngGetRNGGo(this, alg, valueLength, valuePtr uintptr) uintptr {
 }
 
 // rngGetInfoGo is the Go-side handler for EFI_RNG_PROTOCOL.GetInfo.
-// The list is EMPTY, on purpose. The bytes served are a ChaCha8
+// It answers EFI_UNSUPPORTED and writes no list, on purpose: the first
+// algorithm of the list is the default (Protocol/Rng.h:92-93), so an
+// empty list cannot be a success, and the driver "does not support the
+// service" (Protocol/Rng.h:96). The bytes served are a ChaCha8
 // stream seeded from the firmware RNG, which matches none of the
 // identifiers edk2 defines (SP800-90 Hash/HMAC/CTR-256, X9.31 3DES/AES,
 // RAW, ARM_RNDR; Protocol/Rng.h:37-78 at tag edk2-stable202408).
@@ -297,8 +297,7 @@ func rngGetInfoGo(this, listSize, listPtr uintptr) uintptr {
 		return rngEFINotFound
 	}
 
-	// Zero elements, zero bytes: nothing is written to listPtr.
+	// Nothing is written to listPtr or listSize.
 	_ = listPtr
-	*(*uintptr)(unsafe.Pointer(listSize)) = 0
-	return rngEFISuccess
+	return rngEFIUnsupported
 }
