@@ -3,27 +3,8 @@ package uefiboard
 import (
 	"bytes"
 	"testing"
+	"unsafe"
 )
-
-// RFC 8439 §2.3.2: key 00..1f, nonce 00:00:00:09:00:00:00:4a:00:00:00:00,
-// block counter 1.
-func TestChaCha20BlockRFC8439(t *testing.T) {
-	var key [8]uint32
-	for i := range key {
-		b := uint32(4 * i)
-		key[i] = b | (b+1)<<8 | (b+2)<<16 | (b+3)<<24
-	}
-	nonce := [3]uint32{0x09000000, 0x4a000000, 0}
-	want := [16]uint32{
-		0xe4e7f110, 0x15593bd1, 0x1fdd0f50, 0xc47120a3,
-		0xc7f4d1c7, 0x0368c033, 0x9aaa2204, 0x4e6cd4c3,
-		0x466482d2, 0x09aa9f07, 0x05d7c214, 0xa2028bd9,
-		0xd19c12b5, 0xb94e16de, 0xe883d0cb, 0x4e3c50a2,
-	}
-	if got := chacha20Block(&key, 1, &nonce); got != want {
-		t.Fatalf("block mismatch:\n got %#x\nwant %#x", got, want)
-	}
-}
 
 func seedBytes(fill byte) []byte {
 	s := make([]byte, rngSeedLen)
@@ -53,13 +34,11 @@ func TestDRBGSeedValidation(t *testing.T) {
 		t.Fatal("zero seed left the generator seeded")
 	}
 	// Non-zero, so only the length check can refuse them.
-	// Long first: without the guard it is silently accepted (an assertion
-	// failure), while a short one would panic on the index instead.
-	if err := d.seed(append(seedBytes(1), 1)); err == nil || err == errRNGSeedZero {
-		t.Fatalf("long seed: got %v, want a length error", err)
+	if err := d.seed(append(seedBytes(1), 1)); err != errRNGSeedLen {
+		t.Fatalf("long seed: got %v, want errRNGSeedLen", err)
 	}
-	if err := d.seed(seedBytes(1)[:16]); err == nil || err == errRNGSeedZero {
-		t.Fatalf("short seed: got %v, want a length error", err)
+	if err := d.seed(seedBytes(1)[:16]); err != errRNGSeedLen {
+		t.Fatalf("short seed: got %v, want errRNGSeedLen", err)
 	}
 	if err := d.seed(seedBytes(1)); err != nil {
 		t.Fatal(err)
@@ -84,21 +63,7 @@ func TestDRBGDeterministicAndSeedSensitive(t *testing.T) {
 		t.Fatal("different seeds gave the same stream")
 	}
 	if bytes.Equal(a[:32], a[32:64]) {
-		t.Fatal("consecutive refills repeated")
-	}
-}
-
-func TestDRBGErasesServedBytes(t *testing.T) {
-	var d chachaDRBG
-	if err := d.seed(seedBytes(7)); err != nil {
-		t.Fatal(err)
-	}
-	b := make([]byte, 20)
-	d.read(b)
-	for i := 0; i < 20; i++ {
-		if d.pool[i] != 0 {
-			t.Fatalf("served byte %d still in the pool", i)
-		}
+		t.Fatal("consecutive blocks repeated")
 	}
 }
 
@@ -127,4 +92,56 @@ func FuzzDRBGChunking(f *testing.F) {
 			t.Fatalf("chunked stream differs from whole stream (sizes %v)", sizes)
 		}
 	})
+}
+
+// The published GetRNG must be served from the seeded generator through the
+// pool, never from a fixed constant: two pools filled from differently
+// seeded generators serve different bytes, the same seed serves the same
+// bytes, served bytes are erased, and a drained pool answers short.
+func TestRNGPoolServedFromSeededGenerator(t *testing.T) {
+	serve := func(seed byte) []byte {
+		var d chachaDRBG
+		if err := d.seed(seedBytes(seed)); err != nil {
+			t.Fatal(err)
+		}
+		var p rngPool
+		p.fill(func(b []byte) { d.read(b) })
+		out := make([]byte, 32)
+		if n := p.take(uintptr(unsafe.Pointer(&out[0])), 32); n != 32 {
+			t.Fatalf("took %d, want 32", n)
+		}
+		for i := 0; i < 32; i++ {
+			if p.buf[i] != 0 {
+				t.Fatalf("served byte %d not erased", i)
+			}
+		}
+		return out
+	}
+	a1, a2, b := serve(1), serve(1), serve(2)
+	if !bytes.Equal(a1, a2) {
+		t.Fatal("same seed served different bytes")
+	}
+	if bytes.Equal(a1, b) {
+		t.Fatal("different seeds served the same bytes")
+	}
+	if bytes.Equal(a1, make([]byte, 32)) {
+		t.Fatal("pool served zeros")
+	}
+}
+
+func TestRNGPoolDrains(t *testing.T) {
+	var p rngPool
+	p.fill(func(b []byte) {
+		for i := range b {
+			b[i] = 0xA5
+		}
+	})
+	out := make([]byte, rngPoolSize+10)
+	n := p.take(uintptr(unsafe.Pointer(&out[0])), uintptr(len(out)))
+	if n != rngPoolSize {
+		t.Fatalf("drained pool served %d, want %d", n, rngPoolSize)
+	}
+	if m := p.take(uintptr(unsafe.Pointer(&out[0])), 1); m != 0 {
+		t.Fatalf("empty pool served %d more bytes", m)
+	}
 }

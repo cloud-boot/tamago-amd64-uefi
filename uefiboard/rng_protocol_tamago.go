@@ -30,6 +30,7 @@
 package uefiboard
 
 import (
+	"crypto/rand"
 	"unsafe"
 )
 
@@ -67,56 +68,32 @@ func rngGetInfo_trampoline()
 //     wrapper that might end with FP / g-register clobbers.
 
 func init() {
-	rngEntropy = readXorshiftTamago
+	rngEntropy = readRNGPool
 }
 
-// rngXorshiftState is the package-private state of the xorshift64*
-// generator (Marsaglia 2003) we use as the firmware-callback
-// entropy source. The initial seed is a non-zero constant; on
-// every byte returned the state advances. NOT cryptographically
-// strong — the seed is deterministic across boots — but the
-// consumer (Linux EFI-stub on a `nokaslr random.trust_*=0`
-// cmdline) only uses the bytes to satisfy the EFI_RNG_PROTOCOL
-// contract; the actual kernel entropy pool is seeded later
-// from CPU + interrupt timing.
-//
-// Why not crypto/rand: the firmware enters our trampoline on the
-// firmware-side stack with substantially less Go-side runtime
-// state than a normal goroutine. crypto/rand.Read on tamago calls
-// into the Go runtime's GC + sync primitives, which Data Abort
-// when re-entered from the firmware-call context (live trace
-// 2026-06-10, retry path crashed at offset 0x40 inside our own
-// PIE — i.e. inside the runtime's first heap deref under the
-// foreign stack). A self-contained xorshift loop touches NO
-// runtime helpers and fits cleanly inside the //go:nosplit
-// envelope the trampoline established.
-var rngXorshiftState uint64 = 0xa3b195354a39b70d
+// publishedRNGPool backs the published GetRNG. The firmware enters our
+// trampoline on its own stack with little Go runtime state, and
+// crypto/rand there Data Aborted (live trace 2026-06-10), so the
+// callback does no generation: PublishRNG fills the pool from
+// crypto/rand (seeded from the firmware RNG, see board_arm64.go) in
+// ordinary Go context and the callback only copies out and erases
+// (rng_pool.go). Replaces a fixed-seed xorshift.
+var publishedRNGPool rngPool
 
-// readXorshiftTamago is the tamago entropy source. Pure xorshift64*
-// loop, no runtime helpers, no stack-grow. Returns n on success
-// (always).
+// readRNGPool is the tamago entropy source of the published protocol.
+// Returns the bytes served, short when the pool is drained.
 //
 //go:nosplit
-func readXorshiftTamago(buf uintptr, n uintptr) uintptr {
-	state := rngXorshiftState
-	for i := uintptr(0); i < n; i += 8 {
-		// xorshift64* core (Marsaglia + Vigna mix constant).
-		state ^= state >> 12
-		state ^= state << 25
-		state ^= state >> 27
-		v := state * 0x2545F4914F6CDD1D
+func readRNGPool(buf uintptr, n uintptr) uintptr {
+	return publishedRNGPool.take(buf, n)
+}
 
-		// Spill up to 8 bytes from v into the firmware buffer.
-		limit := uintptr(8)
-		if n-i < limit {
-			limit = n - i
-		}
-		for j := uintptr(0); j < limit; j++ {
-			*(*byte)(unsafe.Pointer(buf + i + j)) = byte(v >> (8 * j))
-		}
-	}
-	rngXorshiftState = state
-	return n
+// fillPublishedRNGPool draws a fresh pool from crypto/rand. It runs in
+// Go context, never inside the firmware callback.
+func fillPublishedRNGPool() error {
+	var err error
+	publishedRNGPool.fill(func(b []byte) { _, err = rand.Read(b) })
+	return err
 }
 
 // UninstallAllRNG yanks EFI_RNG_PROTOCOL from every handle in the
@@ -215,6 +192,12 @@ func PublishRNG() (uintptr, error) {
 	bs := getBootServices()
 	if bs == 0 {
 		return 0, ErrNoBootServices
+	}
+
+	// The callback serves from a pre-generated pool; fill it first so
+	// no call can be answered from an empty or stale one.
+	if ferr := fillPublishedRNGPool(); ferr != nil {
+		return 0, ferr
 	}
 
 	// Step 1: enumerate every handle currently publishing

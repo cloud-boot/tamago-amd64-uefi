@@ -28,7 +28,7 @@ import (
 	"github.com/usbarmory/tamago/arm64"
 	"github.com/usbarmory/tamago/arm64/gic"
 
-	_ "github.com/cloud-boot/tamago-uefi/uefiboard"
+	"github.com/cloud-boot/tamago-uefi/uefiboard"
 )
 
 // QEMU `virt` GICv3 (hw/arm/virt.c base_memmap) and the non-secure EL1
@@ -47,6 +47,10 @@ func main() {
 	// Runtime-seeded randomness: differs per boot only if the board's
 	// GetRandomData was seeded from the firmware RNG.
 	println("elprobe: runtime random", maphash.String(maphash.MakeSeed(), "x"), rand.Uint64())
+
+	// Publishing fills the callback's pool from crypto/rand (Go context).
+	h, perr := uefiboard.PublishRNG()
+	println("elprobe: PublishRNG handle", h, "err", perr != nil)
 
 	cpu.InitGenericTimers(0, 0)
 
@@ -68,10 +72,19 @@ func main() {
 
 	var fired atomic.Int32
 	var last atomic.Int32
+	var seen atomic.Uint64 // bit n set: INTID n was acknowledged (n < 64)
 
 	go cpu.ServiceInterrupts(func() {
 		id := g.GetInterrupt()
 		last.Store(int32(id))
+		if id < 64 {
+			for {
+				old := seen.Load()
+				if seen.CompareAndSwap(old, old|1<<uint(id)) {
+					break
+				}
+			}
+		}
 		if id == arm64.TIMER_IRQ {
 			cpu.SetAlarm(0)
 			fired.Add(1)
@@ -86,11 +99,14 @@ func main() {
 		time.Sleep(5 * time.Millisecond)
 	}
 
+	// Report separately what OUR physical timer did and what else arrived:
+	// the firmware's own virtual timer (PPI 27) is not ours.
 	if fired.Load() > 0 {
-		println("elprobe: timer IRQ delivered, intid", int(last.Load()))
+		println("elprobe: OUR physical timer IRQ (intid", int(arm64.TIMER_IRQ), ") delivered, fired", int(fired.Load()))
 	} else {
-		println("elprobe: NO timer IRQ within 2 s, last intid", int(last.Load()))
+		println("elprobe: OUR physical timer IRQ (intid", int(arm64.TIMER_IRQ), ") NOT delivered within 2 s")
 	}
+	println("elprobe: INTID bitmask seen", seen.Load(), "last", int(last.Load()))
 
 	println("elprobe: provoking a data abort (unmapped address)")
 	p := (*byte)(unsafe.Pointer(uintptr(1 << 45)))
