@@ -42,4 +42,4 @@ require (
 	golang.org/x/tools v0.47.0 // indirect
 )
 
-replace github.com/usbarmory/tamago => github.com/tannevaled/tamago v1.26.5-0.20261130191521-679e0da0f6fe
+replace github.com/usbarmory/tamago => github.com/tannevaled/tamago v1.26.5-0.20261202083807-8cce1f5ef05c
